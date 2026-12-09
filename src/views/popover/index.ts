@@ -243,29 +243,68 @@ function renderAccountCard(a: AccountInfo) {
 			usage?.plan ? h("span", { class: "pill" }, usage.plan) : null,
 			status.state === "loading" ? h("span", { class: "spinner", title: t("loading") }) : null,
 		),
-		status.state === "error"
-			? h(
-					"div",
-					{ class: "error" },
-					h("span", null, status.message),
-					status.needsReauth ? renderReauthButtons(a, p) : null,
-				)
-			: null,
+		renderAccountProblem(a, p, status, limits.length ? usage : undefined),
 		...(limits.length ? limits : status.state !== "error" ? [h("div", { class: "limit-meta" }, status.state === "loading" ? t("loading") : t("noData"))] : []),
 	);
+}
+
+/** Last data younger than this is shown as is while a failed refresh is retried. */
+const STALE_AFTER_MS = 15 * 60_000;
+
+/**
+ * A failed refresh. Sign-in problems always show; temporary ones (429, network)
+ * stay hidden while the last data is fresh, then become a quiet note with its age.
+ */
+function renderAccountProblem(a: AccountInfo, p: ProviderInfo | undefined, status: AppState["status"][string], usage: AppState["usage"][string]) {
+	if (status.state !== "error") return null;
+	if (status.needsReauth) return h("div", { class: "error" }, h("span", null, status.message), renderReauthButtons(a, p));
+
+	const name = p?.displayName ?? a.providerId;
+	const retry = status.retryAt ? formatResetAt(status.retryAt) : "";
+	if (!usage) return h("div", { class: "error" }, h("span", null, status.rateLimited ? t("rateLimited", { p: name, t: retry }) : status.message));
+
+	if (Date.now() - Date.parse(usage.fetchedAt) < STALE_AFTER_MS) return null;
+	const ago = formatAgo(usage.fetchedAt);
+	return h(
+		"div",
+		{ class: "stale" },
+		status.rateLimited ? t("staleRateLimited", { ago, p: name, t: retry }) : t("staleError", { ago, e: status.message }),
+	);
+}
+
+/** Age of the oldest data on screen; accounts waiting for a sign-in say so on their card instead. */
+function dataAge(s: AppState): string | undefined {
+	const times = s.accounts
+		.filter((a) => {
+			const st = s.status[a.id];
+			return !(st?.state === "error" && st.needsReauth);
+		})
+		.map((a) => s.usage[a.id]?.fetchedAt)
+		.filter((iso): iso is string => !!iso)
+		.sort();
+	return times[0] ?? s.lastRefreshAt;
 }
 
 /** "Sign in again" for OAuth accounts; CLI-linked ones also get a browser sign-in fallback. */
 function renderReauthButtons(a: AccountInfo, p: ProviderInfo | undefined) {
 	const own = p?.authMethods.find((m) => m.id === a.authMethod);
-	const browser = p?.authMethods.find((m) => m.kind === "browser");
-	if (!own || own.kind === "browser" || !browser) {
+	const browsers = p?.authMethods.filter((m) => m.kind === "browser") ?? [];
+	// A browser sign-in started here is waiting: show that (with Cancel) instead of the buttons.
+	if (p && state!.pendingAuth[a.providerId]) return renderAuthMethods(p);
+	if (!own || own.kind === "browser" || !browsers.length) {
 		return h("button", { class: "btn small", onClick: () => startAuth(a.providerId, a.authMethod) }, t("reconnect"));
 	}
 	return h(
 		"div",
 		{ class: "reauth" },
-		h("button", { class: "btn small primary", onClick: () => startAuth(a.providerId, browser.id) }, t("signInBrowser")),
+		// One browser sign-in: a generic label. Several (e.g. kimi.com / kimi.ai): their own labels.
+		...browsers.map((m) =>
+			h(
+				"button",
+				{ class: "btn small primary", title: m.description, onClick: () => startAuth(a.providerId, m.id) },
+				browsers.length === 1 ? t("signInBrowser") : m.label,
+			),
+		),
 		h("button", { class: "btn small", title: own.description, onClick: () => startAuth(a.providerId, own.id) }, t("reconnect")),
 	);
 }
@@ -320,7 +359,7 @@ function renderMain() {
 		renderUpdateBanner(),
 		renderSummary(),
 		h("div", { class: "cards" }, ...s.accounts.map(renderAccountCard)),
-		h("footer", { class: "foot" }, t("updated", { t: formatAgo(s.lastRefreshAt) })),
+		h("footer", { class: "foot" }, t("updated", { t: formatAgo(dataAge(s)) })),
 	];
 }
 

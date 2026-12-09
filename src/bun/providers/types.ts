@@ -42,7 +42,15 @@ export interface FetchResult {
 /** Thrown when the stored credentials can no longer be used and the user must sign in again. */
 export class ReauthRequiredError extends Error {
 	readonly needsReauth = true;
-	constructor(message: string) {
+	constructor(
+		message: string,
+		/**
+		 * The login belongs to a CLI that renews it itself the next time it runs
+		 * (e.g. an expired Claude Code token). Shown on the card, but without a
+		 * system notification: it usually heals on its own.
+		 */
+		readonly selfHealing = false,
+	) {
 		super(message);
 		this.name = "ReauthRequiredError";
 	}
@@ -71,6 +79,17 @@ export interface UsageProvider {
 	/** SVG path (24x24 viewBox), drawn monochrome. */
 	readonly iconPath: string;
 	readonly authMethods: AuthMethodInfo[];
+	/**
+	 * Auth method that reuses a login of a locally installed CLI (Claude Code,
+	 * Codex, Kimi CLI). When the provider has no account yet, the app tries it
+	 * silently on launch, so a signed-in CLI is picked up without any clicks.
+	 */
+	readonly localAuthMethod?: string;
+	/**
+	 * The usage endpoint's own rate limit: never request one account's usage
+	 * more often than this, whatever the refresh interval is.
+	 */
+	readonly minRefreshSeconds?: number;
 
 	/** Run an auth method and return credentials. Must honour ctx.signal. */
 	authenticate(methodId: string, ctx: ProviderContext): Promise<AuthResult>;

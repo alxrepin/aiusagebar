@@ -1,6 +1,14 @@
 import type { AccountInfo, AccountStatus, AppState, RingRef, Settings, UpdateState, UsageSnapshot } from "../../shared/types";
-import { getProvider, listProviders } from "../providers/registry";
-import { RateLimitedError, ReauthRequiredError, type Credentials, type ProviderContext } from "../providers/types";
+import { allProviders, getProvider, listProviders } from "../providers/registry";
+import {
+	RateLimitedError,
+	ReauthRequiredError,
+	type AuthResult,
+	type Credentials,
+	type FetchResult,
+	type ProviderContext,
+	type UsageProvider,
+} from "../providers/types";
 import { normalizeSettings, type ConfigStore } from "../store/config";
 import type { SecretStore } from "../store/secrets";
 import { isRu, setLanguage } from "../i18n";
@@ -33,6 +41,11 @@ export class UsageService {
 	/** Per-account "don't call before" timestamps after 429s / errors. */
 	private backoffUntil = new Map<string, number>();
 	private failures = new Map<string, number>();
+	/** Accounts whose backoff comes from a 429: not even a manual refresh may skip it. */
+	private rateLimited = new Set<string>();
+	/** When each account's usage was last requested, successful or not. */
+	private lastAttemptAt = new Map<string, number>();
+	private localCheckAt = 0;
 	private listeners = new Set<Listener>();
 	private lastRefreshAt?: string;
 	private update: UpdateState = { currentVersion: "", status: "idle" };
@@ -88,6 +101,7 @@ export class UsageService {
 
 	start() {
 		void this.refreshAll();
+		void this.connectLocalLogins();
 		this.schedule();
 		this.watchForWake();
 	}
@@ -103,7 +117,7 @@ export class UsageService {
 		this.wakeTimer = setInterval(() => {
 			const now = Date.now();
 			if (now - last > TICK * 4) {
-				this.backoffUntil.clear();
+				for (const id of [...this.backoffUntil.keys()]) if (!this.rateLimited.has(id)) this.backoffUntil.delete(id);
 				// Give the network a moment to come back.
 				setTimeout(() => void this.refreshAll({ force: true }), 5_000);
 				this.schedule();
@@ -141,14 +155,33 @@ export class UsageService {
 		this.emit();
 	}
 
-	refreshAccount(accountId: string, opts: { force?: boolean } = {}): Promise<void> {
+	/**
+	 * `force` skips the error backoff (manual refresh, wake from sleep) but not a
+	 * 429 backoff or the provider's minimum interval; `newCredentials` (just
+	 * signed in) skips everything.
+	 */
+	refreshAccount(accountId: string, opts: { force?: boolean; newCredentials?: boolean } = {}): Promise<void> {
 		const existing = this.inflight.get(accountId);
 		if (existing) return existing;
-		if (!opts.force && (this.backoffUntil.get(accountId) ?? 0) > this.now) return Promise.resolve();
+		if (!opts.newCredentials) {
+			const backedOff = (this.backoffUntil.get(accountId) ?? 0) > this.now;
+			if (backedOff && (!opts.force || this.rateLimited.has(accountId))) return Promise.resolve();
+			if (this.tooSoon(accountId)) return Promise.resolve();
+		}
 
 		const p = this.doRefresh(accountId).finally(() => this.inflight.delete(accountId));
 		this.inflight.set(accountId, p);
 		return p;
+	}
+
+	/** The provider's endpoint only takes one request per `minRefreshSeconds` per account. */
+	private tooSoon(accountId: string): boolean {
+		const account = this.data.accounts.find((a) => a.id === accountId);
+		const min = account && getProvider(account.providerId)?.minRefreshSeconds;
+		if (!min) return false;
+		const fetched = Date.parse(this.data.usage[accountId]?.fetchedAt ?? "") || 0;
+		const last = Math.max(fetched, this.lastAttemptAt.get(accountId) ?? 0);
+		return this.now - last < min * 1000;
 	}
 
 	private async doRefresh(accountId: string) {
@@ -161,6 +194,7 @@ export class UsageService {
 		}
 
 		this.status[accountId] = { state: "loading" };
+		this.lastAttemptAt.set(accountId, this.now);
 		this.emit();
 
 		try {
@@ -171,21 +205,12 @@ export class UsageService {
 
 			// The account may have been removed while we were waiting.
 			if (!this.data.accounts.some((a) => a.id === accountId)) return;
-
-			if (result.credentials) await this.deps.secrets.set(secretKey(accountId), JSON.stringify(result.credentials));
-			const snapshot: UsageSnapshot = { ...result.usage, accountId, fetchedAt: new Date(this.now).toISOString() };
-			this.data.usage[accountId] = snapshot;
-			this.checkAlerts(account, snapshot);
-			this.status[accountId] = { state: "ok" };
-			this.reauthNotified.delete(accountId);
-			this.failures.delete(accountId);
-			this.backoffUntil.delete(accountId);
-			await this.deps.config.save();
+			await this.applyUsage(account, result);
 		} catch (err) {
 			const message = err instanceof Error ? err.message : String(err);
 			const needsReauth = err instanceof ReauthRequiredError;
-			this.status[accountId] = { state: "error", message, needsReauth };
-			if (needsReauth && !this.reauthNotified.has(accountId)) {
+			const rateLimited = err instanceof RateLimitedError;
+			if (needsReauth && !err.selfHealing && !this.reauthNotified.has(accountId)) {
 				this.reauthNotified.add(accountId);
 				const name = provider.displayName;
 				const ru = isRu();
@@ -195,16 +220,42 @@ export class UsageService {
 				);
 			}
 
-			// Exponential backoff (1, 2, 4 … 30 min) so a broken account doesn't hammer the API.
+			// Exponential backoff so a broken account doesn't hammer the API:
+			// 1, 2, 4 … 30 min after errors; 5, 10, 20, 30 min after 429s (like
+			// Claude Code, which stays away for 5 minutes when it is rate limited).
 			const n = (this.failures.get(accountId) ?? 0) + 1;
 			this.failures.set(accountId, n);
-			const retryAfter = err instanceof RateLimitedError && err.retryAfterSeconds ? err.retryAfterSeconds * 1000 : 0;
-			const delay = Math.max(retryAfter, Math.min(30, 2 ** (n - 1)) * 60_000);
+			const retryAfter = rateLimited && err.retryAfterSeconds ? err.retryAfterSeconds * 1000 : 0;
+			const delay = Math.max(retryAfter, Math.min(30, (rateLimited ? 5 : 1) * 2 ** (n - 1)) * 60_000);
 			if (!needsReauth) this.backoffUntil.set(accountId, this.now + delay);
+			if (rateLimited) this.rateLimited.add(accountId);
+			else this.rateLimited.delete(accountId);
+			this.status[accountId] = {
+				state: "error",
+				message,
+				needsReauth,
+				...(rateLimited ? { rateLimited } : {}),
+				...(needsReauth ? {} : { retryAt: new Date(this.now + delay).toISOString() }),
+			};
 			console.warn(`[usage] ${account.providerId}/${account.label}: ${message}`);
 		} finally {
 			this.emit();
 		}
+	}
+
+	private async applyUsage(account: AccountInfo, result: FetchResult) {
+		const accountId = account.id;
+		if (result.credentials) await this.deps.secrets.set(secretKey(accountId), JSON.stringify(result.credentials));
+		const snapshot: UsageSnapshot = { ...result.usage, accountId, fetchedAt: new Date(this.now).toISOString() };
+		this.data.usage[accountId] = snapshot;
+		this.checkAlerts(account, snapshot);
+		this.status[accountId] = { state: "ok" };
+		this.lastAttemptAt.set(accountId, this.now);
+		this.reauthNotified.delete(accountId);
+		this.failures.delete(accountId);
+		this.backoffUntil.delete(accountId);
+		this.rateLimited.delete(accountId);
+		await this.deps.config.save();
 	}
 
 	private checkAlerts(account: AccountInfo, snapshot: UsageSnapshot) {
@@ -246,31 +297,83 @@ export class UsageService {
 				signal: abort.signal,
 				addingAnother: this.data.accounts.some((a) => a.providerId === providerId),
 			});
-
-			// Re-connecting an account we already have: update it instead of duplicating.
-			const duplicate = this.data.accounts.find(
-				(a) => a.providerId === providerId && (result.identity ? a.id === accountIdFor(providerId, result.identity) : a.label === result.label),
-			);
-			const account: AccountInfo = duplicate ?? {
-				id: result.identity ? accountIdFor(providerId, result.identity) : `${providerId}-${crypto.randomUUID().slice(0, 8)}`,
-				providerId,
-				label: result.label,
-				authMethod: methodId,
-				addedAt: new Date(this.now).toISOString(),
-			};
-			account.authMethod = methodId;
-
-			await this.deps.secrets.set(secretKey(account.id), JSON.stringify(result.credentials));
-			if (!duplicate) this.data.accounts.push(account);
-			this.failures.delete(account.id);
-			this.backoffUntil.delete(account.id);
-			await this.deps.config.save();
-			await this.refreshAccount(account.id, { force: true });
-			return account;
+			this.data.localDismissed = this.data.localDismissed.filter((id) => id !== providerId);
+			return await this.saveAccount(provider, methodId, result);
 		} finally {
 			if (this.pendingAuth.get(providerId)?.id === flowId) this.pendingAuth.delete(providerId);
 			this.emit();
 		}
+	}
+
+	/** `firstUsage`: limits already fetched with these credentials, so they aren't requested twice. */
+	private async saveAccount(provider: UsageProvider, methodId: string, result: AuthResult, firstUsage?: FetchResult): Promise<AccountInfo> {
+		const providerId = provider.id;
+		// Re-connecting an account we already have: update it instead of duplicating.
+		const duplicate = this.data.accounts.find(
+			(a) => a.providerId === providerId && (result.identity ? a.id === accountIdFor(providerId, result.identity) : a.label === result.label),
+		);
+		const account: AccountInfo = duplicate ?? {
+			id: result.identity ? accountIdFor(providerId, result.identity) : `${providerId}-${crypto.randomUUID().slice(0, 8)}`,
+			providerId,
+			label: result.label,
+			authMethod: methodId,
+			addedAt: new Date(this.now).toISOString(),
+		};
+		account.authMethod = methodId;
+
+		await this.deps.secrets.set(secretKey(account.id), JSON.stringify(result.credentials));
+		if (!duplicate) this.data.accounts.push(account);
+		this.failures.delete(account.id);
+		this.backoffUntil.delete(account.id);
+		this.rateLimited.delete(account.id);
+		await this.deps.config.save();
+		if (firstUsage) await this.applyUsage(account, firstUsage);
+		else await this.refreshAccount(account.id, { newCredentials: true });
+		return account;
+	}
+
+	/**
+	 * Connects the logins of locally installed CLIs (Claude Code, Codex, Kimi
+	 * CLI) for providers that have no account yet, so a signed-in CLI just
+	 * works. Providers whose accounts the user removed are left alone. Without
+	 * a usable CLI login nothing happens and the popover offers to sign in.
+	 */
+	async connectLocalLogins(opts: { minIntervalMs?: number } = {}): Promise<AccountInfo[]> {
+		if (opts.minIntervalMs && this.now - this.localCheckAt < opts.minIntervalMs) return [];
+		this.localCheckAt = this.now;
+		const wanted = (p: UsageProvider) =>
+			!!p.localAuthMethod &&
+			!this.pendingAuth.has(p.id) &&
+			!this.data.localDismissed.includes(p.id) &&
+			!this.data.accounts.some((a) => a.providerId === p.id);
+
+		const connected = await Promise.all(
+			allProviders()
+				.filter(wanted)
+				.map(async (p) => {
+					let result: AuthResult;
+					let usage: FetchResult;
+					try {
+						result = await p.authenticate(p.localAuthMethod!, { ...this.deps.baseContext });
+						// Without a stable identity a later browser sign-in would duplicate the account.
+						if (!result.identity) return null;
+						// Only a login that works right now is connected; a stale one would just be an error card.
+						usage = await p.fetchUsage(result.credentials, { ...this.deps.baseContext });
+					} catch {
+						return null; // no usable CLI login: the popover offers to sign in
+					}
+					if (!wanted(p)) return null;
+					const account = await this.saveAccount(p, p.localAuthMethod!, result, usage);
+					const ru = isRu();
+					this.deps.notify?.(
+						"AIUsageBar",
+						ru ? `${p.displayName} подключён через локальный вход: ${account.label}` : `${p.displayName} connected using the local login: ${account.label}`,
+					);
+					return account;
+				}),
+		);
+		this.emit();
+		return connected.filter((a): a is AccountInfo => a !== null);
 	}
 
 	cancelAuth(providerId: string) {
@@ -282,7 +385,14 @@ export class UsageService {
 	}
 
 	async removeAccount(accountId: string) {
+		const removed = this.data.accounts.find((a) => a.id === accountId);
 		this.data.accounts = this.data.accounts.filter((a) => a.id !== accountId);
+		// The user doesn't want this provider: don't reconnect its CLI login on the next launch.
+		if (removed && !this.data.accounts.some((a) => a.providerId === removed.providerId) && !this.data.localDismissed.includes(removed.providerId)) {
+			this.data.localDismissed.push(removed.providerId);
+		}
+		this.rateLimited.delete(accountId);
+		this.lastAttemptAt.delete(accountId);
 		delete this.data.usage[accountId];
 		delete this.status[accountId];
 		const alerted = new Set(this.data.alerted);

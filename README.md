@@ -4,7 +4,7 @@
 
 # AIUsageBar
 
-**Your ChatGPT and Claude usage limits as activity rings in the menu bar / system tray**
+**Your Claude, ChatGPT and Kimi usage limits as activity rings in the menu bar / system tray**
 
 [![Build & Release](https://github.com/alxrepin/aiusagebar/actions/workflows/release.yml/badge.svg)](https://github.com/alxrepin/aiusagebar/actions/workflows/release.yml)
 [![Latest release](https://img.shields.io/github/v/release/alxrepin/aiusagebar?label=release&color=111)](https://github.com/alxrepin/aiusagebar/releases/latest)
@@ -45,7 +45,8 @@ The tray icon shows how much of each limit you have used: the fuller the ring, t
 - **Details on click:** percentages, progress bars, "resets in 2h 18m · 12:10", your plan (Plus, Pro, Max…).
 - **Tooltip on Windows:** hover the tray icon to see the percentage used and time to reset for every account.
 - **Low-limit alerts.** A system notification when less than a set share of a limit is left (15% by default). One notification per limit, re-armed after the limit resets. The threshold and the alerts themselves are configurable.
-- **Background refresh** every minute by default (1–30 min, configurable), plus an instant refresh when you open the popover. Errors and rate limits back off exponentially.
+- **Background refresh** every minute by default (1–30 min, configurable), plus an instant refresh when you open the popover. Claude's usage endpoint is asked at most once every 3 minutes, since it rejects anything more frequent. Errors and rate limits back off exponentially, and the last data stays on screen meanwhile.
+- **Picks up your CLI logins.** If Claude Code, Codex or Kimi Code CLI is signed in on this computer, that provider is connected on launch, no clicks needed. Without one (or if it stops working) the popover offers to sign in with the browser.
 - **Multiple providers and accounts**, including several accounts of the same provider (e.g. work and personal Claude), added and removed in two clicks.
 - **Self-healing connections.** Expired tokens are refreshed automatically (on 401 and 403). If a sign-in really is gone, the card shows "Sign in again" and you get a single notification. After sleep or a network change the data refreshes right away.
 - **Starts with your computer** (can be turned off in Settings).
@@ -103,32 +104,36 @@ macOS and Windows flag files downloaded by a **browser** (quarantine attribute /
 
 ## How it works
 
-On first launch, open the popover and connect a provider. Each provider offers two ways to sign in:
+On launch AIUsageBar looks for signed-in CLIs (Claude Code, Codex, Kimi Code CLI) and connects their providers by itself. Anything else you connect in the popover; each provider offers browser sign-in and the CLI login:
 
 | | Browser sign-in | Existing CLI login |
 | --- | --- | --- |
 | **Claude** | "Sign in with Claude" opens claude.ai | "Use Claude Code login" reuses the `claude` CLI sign-in |
 | **ChatGPT** | "Sign in with ChatGPT" opens chatgpt.com | "Use Codex CLI login" reuses `~/.codex/auth.json` |
+| **Kimi** | "Sign in on kimi.com" or "Sign in on kimi.ai" (the international site) | "Use Kimi Code CLI login" reuses `~/.kimi-code` |
 
-**Browser sign-in** is OAuth 2.0 with PKCE. The app briefly listens on `localhost`, the browser redirects the authorization code there, and the app exchanges it for tokens itself. Tokens are refreshed automatically. No intermediate server.
+**Browser sign-in** is OAuth 2.0 with PKCE. The app briefly listens on `localhost`, the browser redirects the authorization code there, and the app exchanges it for tokens itself. Kimi uses the device flow instead, like `kimi login`: you confirm the sign-in on kimi.com / kimi.ai and the app picks up the tokens. Tokens are refreshed automatically. No intermediate server.
 
-**CLI login** is read-only: AIUsageBar never rotates Claude Code or Codex tokens, so your CLI keeps working.
+**CLI login** is read-only: AIUsageBar never rotates Claude Code, Codex or Kimi tokens, so your CLI keeps working. The CLIs renew their tokens themselves while you use them. If a CLI token has expired, the card says so (no notification) and offers browser sign-in; it recovers by itself the next time you run the CLI.
+
+**Automatic connection** only happens for a provider with no account. If you remove a provider's last account, its CLI login is no longer connected automatically; adding an account by hand turns that back on.
 
 **Several accounts of one provider.** Click **+** next to the provider in Settings again. For ChatGPT the sign-in page asks which account to use; for Claude, sign out on claude.ai first (or pick another account there). Accounts are told apart by their provider account id, so reconnecting the same account updates it instead of creating a duplicate.
 
-**When an API stops answering.** On 401/403 the app refreshes the token and retries. If the refresh is rejected, the card switches to "Sign in again" (CLI-linked accounts also get "Sign in with browser"), and a notification is shown once. Other errors (network, 5xx, 429) keep the last known data on screen and retry with growing pauses (1 → 30 min, honouring `Retry-After`).
+**When an API stops answering.** On 401/403 the app refreshes the token and retries. If the refresh is rejected, the card switches to "Sign in again" (CLI-linked accounts also get "Sign in with browser"), and a notification is shown once. Other errors (network, 5xx) keep the last known data on screen and retry with growing pauses (1 → 30 min). After a 429 the pause starts at 5 minutes (5 → 10 → 20 → 30 min, or longer if `Retry-After` says so), and a manual refresh doesn't skip it. The card stays quiet while the data is under 15 minutes old, then shows its age.
 
 Limits come from the same endpoints the official CLIs use:
 
 - Claude: `api.anthropic.com/api/oauth/usage` — 5-hour, weekly, and per-model (Opus / Sonnet) limits;
-- ChatGPT: `chatgpt.com/backend-api/wham/usage` — primary and secondary rate-limit windows.
+- ChatGPT: `chatgpt.com/backend-api/wham/usage` — primary and secondary rate-limit windows;
+- Kimi: `api.kimi.com/coding/v1/usages` (`api.kimi.ai` for kimi.ai accounts) — 5-hour, weekly and monthly Kimi Code limits.
 
 > [!NOTE]
-> These endpoints are not part of a public API and may change. Their URLs live in the `CLAUDE_OAUTH` and `CHATGPT_OAUTH` constants so they are easy to update.
+> These endpoints are not part of a public API and may change. Their URLs live in the `CLAUDE_OAUTH`, `CHATGPT_OAUTH` and `KIMI_OAUTH` constants so they are easy to update.
 
 ## Privacy
 
-- **No server.** The app only talks to OpenAI and Anthropic, directly from your computer.
+- **No server.** The app only talks to Anthropic, OpenAI and Moonshot AI (Kimi), directly from your computer.
 - **No telemetry or analytics.**
 - **Tokens live in the OS secret store**, never in the settings file:
 
@@ -177,7 +182,7 @@ bun run build:stable # installer for the current OS → artifacts/
 src/
 ├─ shared/            types and the RPC contract between Bun and the webview
 ├─ bun/               main process
-│  ├─ providers/      UsageProvider + claude/ and chatgpt/ implementations
+│  ├─ providers/      UsageProvider + claude/, chatgpt/ and kimi/ implementations
 │  ├─ auth/           PKCE, loopback listener for OAuth
 │  ├─ usage/          accounts & refresh service, rings, low-limit alerts
 │  ├─ store/          config.json and the secret store
@@ -222,7 +227,7 @@ export class GeminiProvider implements UsageProvider {
 
 **2.** Add `new GeminiProvider()` to `src/bun/providers/registry.ts`.
 
-Sign-in buttons, cards, ring selection, alerts, background refresh and token storage all work automatically. Throw `ReauthRequiredError` to show a "Sign in again" button on the card; throw `RateLimitedError` to back off.
+Sign-in buttons, cards, ring selection, alerts, background refresh and token storage all work automatically. Throw `ReauthRequiredError` to show a "Sign in again" button on the card; throw `RateLimitedError` to back off. Set `localAuthMethod` to the id of an auth method that reuses a local CLI login, and it is connected automatically on launch; set `minRefreshSeconds` if the usage endpoint can't take a request every minute.
 
 ### Releases
 
@@ -246,4 +251,4 @@ Apple signing and notarisation are optional. To enable them, add `ELECTROBUN_DEV
 
 [MIT](LICENSE). Use, modify and share freely.
 
-AIUsageBar is an independent project and is not affiliated with OpenAI or Anthropic. ChatGPT and Claude are trademarks of their respective owners.
+AIUsageBar is an independent project and is not affiliated with Anthropic, OpenAI or Moonshot AI. Claude, ChatGPT and Kimi are trademarks of their respective owners.

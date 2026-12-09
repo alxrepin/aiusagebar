@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerProvider } from "../src/bun/providers/registry";
-import { ReauthRequiredError, type UsageProvider } from "../src/bun/providers/types";
+import { RateLimitedError, ReauthRequiredError, type UsageProvider } from "../src/bun/providers/types";
 import { ConfigStore } from "../src/bun/store/config";
 import { MemoryStore } from "../src/bun/store/secrets";
 import { UsageService } from "../src/bun/usage/service";
@@ -110,7 +110,7 @@ describe("UsageService", () => {
 
 		fail = new Error("boom");
 		await service.refreshAll({ force: true });
-		expect(service.getState().status[a.id]).toEqual({ state: "error", message: "boom", needsReauth: false });
+		expect(service.getState().status[a.id]).toMatchObject({ state: "error", message: "boom", needsReauth: false });
 
 		const before = calls;
 		await service.refreshAll(); // within backoff → skipped
@@ -204,5 +204,229 @@ describe("settings migration", () => {
 		await store.load();
 		expect(store.data.settings.refreshMinutes).toBe(1);
 		expect(store.data.version).toBe(2);
+	});
+});
+
+describe("UsageService rate limits", () => {
+	let limitedCalls = 0;
+	let limitedFail: Error | null = null;
+	const limited: UsageProvider = {
+		id: "limited",
+		displayName: "Limited",
+		iconPath: "",
+		authMethods: [{ id: "token", label: "Token", description: "", kind: "instant" }],
+		minRefreshSeconds: 180,
+		async authenticate() {
+			return { credentials: {}, label: "me@example.com", identity: "limited-1" };
+		},
+		async fetchUsage() {
+			limitedCalls++;
+			if (limitedFail) throw limitedFail;
+			return { usage: { windows: [{ id: "weekly", label: "Weekly", shortLabel: "7d", kind: "long", usedPercent: 13 }] } };
+		},
+	};
+	registerProvider(limited);
+
+	function clockedService() {
+		const dir = mkdtempSync(join(tmpdir(), "aiub-"));
+		const clock = { now: Date.parse("2026-12-09T12:00:00Z") };
+		const service = new UsageService({
+			config: new ConfigStore(join(dir, "config.json")),
+			secrets: new MemoryStore(),
+			platform: "mac",
+			now: () => clock.now,
+			baseContext: { openUrl() {}, fetch, homeDir: dir, platform: "linux" },
+		});
+		return { service, clock };
+	}
+
+	beforeEach(() => {
+		limitedCalls = 0;
+		limitedFail = null;
+	});
+
+	test("a provider's minimum interval holds even for manual refreshes", async () => {
+		const { service, clock } = clockedService();
+		const a = await service.startAuth("limited", "token");
+		expect(limitedCalls).toBe(1);
+
+		clock.now += 60_000;
+		await service.refreshAll();
+		await service.refreshAll({ force: true });
+		expect(limitedCalls).toBe(1);
+
+		clock.now += 120_000;
+		await service.refreshAll();
+		expect(limitedCalls).toBe(2);
+		expect(service.getState().status[a.id]).toEqual({ state: "ok" });
+	});
+
+	test("a 429 keeps the data, backs off from 5 minutes and is not skipped by a manual refresh", async () => {
+		const { service, clock } = clockedService();
+		const a = await service.startAuth("limited", "token");
+
+		clock.now += 180_000;
+		limitedFail = new RateLimitedError("Limited usage API is rate limiting");
+		await service.refreshAll();
+		expect(limitedCalls).toBe(2);
+		const status = service.getState().status[a.id];
+		expect(status).toMatchObject({ state: "error", rateLimited: true, needsReauth: false });
+		expect(status?.state === "error" && Date.parse(status.retryAt!)).toBe(clock.now + 5 * 60_000);
+		expect(service.getState().usage[a.id]?.windows[0]?.usedPercent).toBe(13);
+
+		clock.now += 4 * 60_000;
+		await service.refreshAll({ force: true });
+		expect(limitedCalls).toBe(2);
+
+		// The second 429 in a row doubles the pause.
+		clock.now += 60_000;
+		await service.refreshAll();
+		expect(limitedCalls).toBe(3);
+		const again = service.getState().status[a.id];
+		expect(again?.state === "error" && Date.parse(again.retryAt!)).toBe(clock.now + 10 * 60_000);
+
+		limitedFail = null;
+		clock.now += 10 * 60_000;
+		await service.refreshAll();
+		expect(service.getState().status[a.id]).toEqual({ state: "ok" });
+	});
+
+	test("Retry-After longer than the backoff wins", async () => {
+		const { service, clock } = clockedService();
+		const a = await service.startAuth("limited", "token");
+		clock.now += 180_000;
+		limitedFail = new RateLimitedError("slow down", 3600);
+		await service.refreshAll();
+		const status = service.getState().status[a.id];
+		expect(status?.state === "error" && Date.parse(status.retryAt!)).toBe(clock.now + 3600_000);
+	});
+});
+
+describe("UsageService local CLI logins", () => {
+	let cliLogin: { identity?: string } | null = null;
+	let notes: string[] = [];
+	const local: UsageProvider = {
+		id: "localcli",
+		displayName: "LocalCli",
+		iconPath: "",
+		localAuthMethod: "cli",
+		authMethods: [
+			{ id: "oauth", label: "Browser", description: "", kind: "browser" },
+			{ id: "cli", label: "CLI", description: "", kind: "instant" },
+		],
+		async authenticate(methodId) {
+			if (methodId === "cli") {
+				if (!cliLogin) throw new Error("No CLI login found");
+				return { credentials: { source: "cli" }, label: "cli@example.com", identity: cliLogin.identity };
+			}
+			return { credentials: { source: "oauth" }, label: "web@example.com", identity: "web-user" };
+		},
+		async fetchUsage() {
+			return { usage: { windows: [{ id: "session", label: "Session", shortLabel: "5h", kind: "short", usedPercent: 5 }] } };
+		},
+	};
+	registerProvider(local);
+
+	// "linux" + an empty home: the real Claude / Codex / Kimi providers find no CLI login here.
+	function localService(dir = mkdtempSync(join(tmpdir(), "aiub-"))) {
+		const config = new ConfigStore(join(dir, "config.json"));
+		const service = new UsageService({
+			config,
+			secrets: new MemoryStore(),
+			platform: "linux",
+			notify: (title, body) => notes.push(`${title}: ${body}`),
+			baseContext: { openUrl() {}, fetch, homeDir: dir, platform: "linux" },
+		});
+		return { service, config, dir };
+	}
+
+	beforeEach(() => {
+		cliLogin = { identity: "cli-user" };
+		notes = [];
+	});
+
+	test("a signed-in CLI is connected without any clicks, once", async () => {
+		const { service } = localService();
+		const connected = await service.connectLocalLogins();
+		expect(connected.map((a) => [a.providerId, a.authMethod, a.label])).toEqual([["localcli", "cli", "cli@example.com"]]);
+		expect(service.getState().usage[connected[0]!.id]?.windows[0]?.usedPercent).toBe(5);
+		expect(notes).toEqual([expect.stringContaining("cli@example.com")]);
+
+		expect(await service.connectLocalLogins()).toEqual([]);
+		expect(service.getState().accounts).toHaveLength(1);
+	});
+
+	test("nothing happens without a CLI login or a stable identity", async () => {
+		const { service } = localService();
+		cliLogin = null;
+		expect(await service.connectLocalLogins()).toEqual([]);
+		cliLogin = {};
+		expect(await service.connectLocalLogins()).toEqual([]);
+		expect(service.getState().accounts).toEqual([]);
+	});
+
+	test("a CLI login the API rejects is not connected", async () => {
+		const { service } = localService();
+		const original = local.fetchUsage;
+		local.fetchUsage = async () => {
+			throw new ReauthRequiredError("CLI token expired", true);
+		};
+		try {
+			expect(await service.connectLocalLogins()).toEqual([]);
+		} finally {
+			local.fetchUsage = original;
+		}
+		expect(service.getState().accounts).toEqual([]);
+		expect(notes).toEqual([]);
+		// It works again later (e.g. the CLI renewed its token): connected then.
+		expect(await service.connectLocalLogins()).toHaveLength(1);
+	});
+
+	test("a provider that already has an account is left alone", async () => {
+		const { service } = localService();
+		await service.startAuth("localcli", "oauth");
+		expect(await service.connectLocalLogins()).toEqual([]);
+		expect(service.getState().accounts.map((a) => a.authMethod)).toEqual(["oauth"]);
+	});
+
+	test("removing the provider's last account stops auto-connecting it, even after a restart", async () => {
+		const { service, dir } = localService();
+		const [a] = await service.connectLocalLogins();
+		await service.removeAccount(a!.id);
+		expect(await service.connectLocalLogins()).toEqual([]);
+
+		const restarted = localService(dir);
+		await restarted.config.load();
+		expect(await restarted.service.connectLocalLogins()).toEqual([]);
+
+		// Signing in by hand undoes that.
+		await restarted.service.startAuth("localcli", "cli");
+		expect(restarted.config.data.localDismissed).toEqual([]);
+	});
+
+	test("checks are throttled when asked to", async () => {
+		const { service } = localService();
+		cliLogin = null;
+		await service.connectLocalLogins();
+		cliLogin = { identity: "cli-user" };
+		expect(await service.connectLocalLogins({ minIntervalMs: 60_000 })).toEqual([]);
+		expect(await service.connectLocalLogins()).toHaveLength(1);
+	});
+
+	test("an expired CLI token shows on the card but sends no notification", async () => {
+		const { service } = localService();
+		const [a] = await service.connectLocalLogins();
+		notes = [];
+		const original = local.fetchUsage;
+		local.fetchUsage = async () => {
+			throw new ReauthRequiredError("CLI token expired. Run the CLI once.", true);
+		};
+		try {
+			await service.refreshAll({ force: true });
+		} finally {
+			local.fetchUsage = original;
+		}
+		expect(service.getState().status[a!.id]).toMatchObject({ state: "error", needsReauth: true });
+		expect(notes).toEqual([]);
 	});
 });

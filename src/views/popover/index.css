@@ -539,6 +539,11 @@ body {
 	flex: 1;
 }
 
+.stale {
+	font-size: var(--fs-small);
+	color: var(--fg-2);
+}
+
 .foot {
 	display: flex;
 	justify-content: center;

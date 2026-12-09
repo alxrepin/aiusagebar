@@ -37,11 +37,12 @@ export function trayTooltip(state: AppState, ru: boolean, now = Date.now()): str
 			const provider = state.providers.find((p) => p.id === a.providerId)?.displayName ?? a.providerId;
 			const name = (perProvider.get(a.providerId) ?? 0) > 1 ? `${provider} (${a.label.split("@")[0]})` : provider;
 			const status = state.status[a.id];
-			if (status?.state === "error") {
+			const windows = state.usage[a.id]?.windows ?? [];
+			// A temporary failure (429, network) keeps showing the last data; it's retried in the background.
+			if (status?.state === "error" && (status.needsReauth || !windows.length)) {
 				const msg = status.needsReauth ? (ru ? "нужно войти заново" : "sign in again") : ru ? "ошибка" : "error";
 				return `${name}: ${msg}`;
 			}
-			const windows = state.usage[a.id]?.windows ?? [];
 			const picked = (["short", "long"] as const)
 				.map((kind) => windows.find((w) => w.kind === kind))
 				.filter((w): w is LimitWindow => !!w);

@@ -40,6 +40,16 @@ if (scenario === "two") {
 	};
 }
 
+// ?stale=1: Claude answered 429 and its data is 20 minutes old.
+const stale = !!q.get("stale");
+const rateLimited = {
+	state: "error" as const,
+	message: "Claude usage API is rate limiting",
+	rateLimited: true,
+	retryAt: inH(0.07),
+};
+if (stale && usage["claude-1"]) usage["claude-1"].fetchedAt = inH(-1 / 3);
+
 const settings: AppState["settings"] = { refreshMinutes: 1, ringMode: "auto", rings: [null, null, null], iconTheme: "auto", showPercentInMenuBar: false, alertsEnabled: true, alertThreshold: 15, launchAtLogin: true, providerColors: q.get("colors") ? { claude: "#ff9f0a", chatgpt: "#30d158" } : {}, language: "system", theme: "system" };
 
 const state = (): AppState => ({
@@ -47,7 +57,7 @@ const state = (): AppState => ({
 	providers: listProviders(),
 	accounts,
 	usage,
-	status: Object.fromEntries(accounts.map((a) => [a.id, { state: "ok" as const }])),
+	status: Object.fromEntries(accounts.map((a) => [a.id, a.id === "claude-1" && stale ? rateLimited : { state: "ok" as const }])),
 	rings: resolveRings(settings, accounts, usage),
 	settings,
 	pendingAuth: {},
