@@ -119,6 +119,10 @@ export class ClaudeProvider implements UsageProvider {
 	// Stylised asterisk / spark, monochrome.
 	readonly iconPath =
 		"M12 2.5l1.6 6.1 5.1-3.7-3.2 5.4 6 .7-6 1.9 4.2 4.6-5.7-2.3.4 6.3-2.4-5.8-2.4 5.8.4-6.3-5.7 2.3 4.2-4.6-6-1.9 6-.7-3.2-5.4 5.1 3.7z";
+	readonly localAuthMethod = "claude-code";
+	// The usage endpoint rate-limits per token: one request a minute gets every
+	// other one rejected with 429. Claude Code itself backs off for 5 minutes.
+	readonly minRefreshSeconds = 180;
 	readonly authMethods = [
 		{
 			id: "oauth",
@@ -144,6 +148,9 @@ export class ClaudeProvider implements UsageProvider {
 		const cli = await readClaudeCodeCredentials(ctx);
 		if (!cli) {
 			throw new Error("No Claude Code login found. Run `claude` and sign in first, or use browser sign-in.");
+		}
+		if (isExpired(cli)) {
+			throw new Error("The Claude Code login has expired. Run `claude` once to renew it, or use browser sign-in.");
 		}
 		const plan = planName(cli.subscriptionType);
 		const profile = await this.fetchProfile(cli.accessToken, ctx).catch(() => undefined);
@@ -239,8 +246,9 @@ export class ClaudeProvider implements UsageProvider {
 		if (creds.source === "claude-code") {
 			const cli = await readClaudeCodeCredentials(ctx);
 			if (!cli) throw new ReauthRequiredError("Claude Code login not found. Run `claude` to sign in again.");
-			if (cli.expiresAt !== undefined && cli.expiresAt < Date.now()) {
-				throw new ReauthRequiredError("Claude Code token expired. Run `claude` once to refresh it.");
+			if (isExpired(cli)) {
+				// Claude Code renews it the next time it runs; we must not, or the CLI would be signed out.
+				throw new ReauthRequiredError("Claude Code token expired. Run `claude` once to refresh it.", true);
 			}
 			accessToken = cli.accessToken;
 			plan = plan ?? planName(cli.subscriptionType);
@@ -293,6 +301,8 @@ export class ClaudeProvider implements UsageProvider {
 		}
 	}
 }
+
+const isExpired = (cli: { expiresAt?: number }) => cli.expiresAt !== undefined && cli.expiresAt < Date.now();
 
 function toOAuthCreds(token: TokenResponse): OAuthCreds {
 	return {

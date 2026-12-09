@@ -25,11 +25,18 @@ export interface ConfigFile {
 	usage: Record<string, UsageSnapshot>;
 	/** Limits that are currently below the alert threshold and were already notified ("accountId|windowId"). */
 	alerted: string[];
+	/**
+	 * Providers whose last account the user removed. Their local CLI login is
+	 * no longer connected automatically.
+	 */
+	localDismissed: string[];
 }
+
+const strings = (v: unknown) => (Array.isArray(v) ? v.filter((k): k is string => typeof k === "string") : []);
 
 /** Non-secret app state persisted as JSON. Tokens live in the SecretStore. */
 export class ConfigStore {
-	data: ConfigFile = { version: 2, settings: { ...DEFAULT_SETTINGS }, accounts: [], usage: {}, alerted: [] };
+	data: ConfigFile = { version: 2, settings: { ...DEFAULT_SETTINGS }, accounts: [], usage: {}, alerted: [], localDismissed: [] };
 	private writing: Promise<void> = Promise.resolve();
 
 	constructor(readonly path: string) {}
@@ -44,7 +51,8 @@ export class ConfigStore {
 					settings: normalizeSettings(migrateSettings(raw.version, raw.settings)),
 					accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
 					usage: raw.usage && typeof raw.usage === "object" ? raw.usage : {},
-					alerted: Array.isArray(raw.alerted) ? raw.alerted.filter((k) => typeof k === "string") : [],
+					alerted: strings(raw.alerted),
+					localDismissed: strings(raw.localDismissed),
 				};
 			} catch (err) {
 				console.warn("[config] could not parse, starting fresh:", err);

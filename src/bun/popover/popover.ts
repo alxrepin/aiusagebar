@@ -166,6 +166,8 @@ export class Popover {
 		this.rpc.send.shown({});
 		this.rpc.send.state(this.service.getState());
 		void this.service.refreshIfStale();
+		// A CLI may have been signed in since launch.
+		void this.service.connectLocalLogins({ minIntervalMs: 5 * 60_000 });
 		// Windows: close on a click outside the popover (see winWindow.ts).
 		if (this.platform === "win") {
 			this.stopWatch?.();

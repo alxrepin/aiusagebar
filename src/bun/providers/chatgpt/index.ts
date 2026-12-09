@@ -150,6 +150,7 @@ export class ChatGptProvider implements UsageProvider {
 	// Hexagonal knot, monochrome.
 	readonly iconPath =
 		"M12 2.6 20.1 7.3v9.4L12 21.4 3.9 16.7V7.3L12 2.6zm0 2.3L5.9 8.4v7.2l6.1 3.5 6.1-3.5V8.4L12 4.9zm0 3.2 3.4 2v3.9L12 16l-3.4-2v-3.9L12 8.1z";
+	readonly localAuthMethod = "codex";
 	readonly authMethods = [
 		{
 			id: "oauth",
@@ -169,6 +170,10 @@ export class ChatGptProvider implements UsageProvider {
 		if (methodId === "codex") {
 			const tokens = await readCodexAuth(ctx);
 			if (!tokens) throw new Error("No Codex CLI login found. Run `codex login` first, or use browser sign-in.");
+			const exp = decodeJwt(tokens.accessToken).exp;
+			if (typeof exp === "number" && exp * 1000 < Date.now()) {
+				throw new Error("The Codex CLI login has expired. Run `codex` once to renew it, or use browser sign-in.");
+			}
 			const c = claimsOf(tokens.idToken);
 			return { credentials: { source: "codex" } satisfies CliCreds, label: c.email ?? "Codex CLI", identity: c.accountId ?? tokens.accountId };
 		}
@@ -290,11 +295,9 @@ export class ChatGptProvider implements UsageProvider {
 			res = await request(updated);
 		}
 		if (res.status === 401 || res.status === 403) {
-			throw new ReauthRequiredError(
-				creds.source === "codex"
-					? "Codex CLI token expired. Run `codex` once to refresh it."
-					: "ChatGPT session expired. Please sign in again.",
-			);
+			throw creds.source === "codex"
+				? new ReauthRequiredError("Codex CLI token expired. Run `codex` once to refresh it.", true)
+				: new ReauthRequiredError("ChatGPT session expired. Please sign in again.");
 		}
 		if (res.status === 429) {
 			throw new RateLimitedError("ChatGPT usage API is rate limiting", Number(res.headers.get("retry-after")) || undefined);

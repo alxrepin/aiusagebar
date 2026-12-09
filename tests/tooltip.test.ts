@@ -50,6 +50,12 @@ describe("trayTooltip", () => {
 		expect(trayTooltip(s, false, NOW)).toBe("ChatGPT (work): 5h 90%\nChatGPT (home): sign in again");
 	});
 
+	test("a rate-limited account keeps showing its last data", () => {
+		const s = state([{ id: "a", providerId: "claude", label: "me@x.com", windows: [win("long", "7d", 13)] }]);
+		s.status.a = { state: "error", message: "Claude usage API is rate limiting", needsReauth: false, rateLimited: true };
+		expect(trayTooltip(s, false, NOW)).toBe("Claude: 7d 13%");
+	});
+
 	test("fits the Windows limit", () => {
 		const accounts = Array.from({ length: 5 }, (_, i) => ({
 			id: String(i),

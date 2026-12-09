@@ -1,18 +1,23 @@
 import type { ProviderInfo } from "../../shared/types";
 import { ChatGptProvider } from "./chatgpt";
 import { ClaudeProvider } from "./claude";
+import { KimiProvider } from "./kimi";
 import type { UsageProvider } from "./types";
 
 /**
  * All known providers. Adding a provider = implementing `UsageProvider`
  * and appending an instance here; nothing else needs to change.
  */
-const providers: UsageProvider[] = [new ClaudeProvider(), new ChatGptProvider()];
+const providers: UsageProvider[] = [new ClaudeProvider(), new ChatGptProvider(), new KimiProvider()];
 
 const byId = new Map(providers.map((p) => [p.id, p]));
 
 export function getProvider(id: string): UsageProvider | undefined {
 	return byId.get(id);
+}
+
+export function allProviders(): readonly UsageProvider[] {
+	return providers;
 }
 
 export function listProviders(): ProviderInfo[] {

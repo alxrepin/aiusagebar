@@ -37,7 +37,15 @@ export type AccountStatus =
 	| { state: "idle" }
 	| { state: "loading" }
 	| { state: "ok" }
-	| { state: "error"; message: string; needsReauth?: boolean };
+	| {
+			state: "error";
+			message: string;
+			needsReauth?: boolean;
+			/** The provider answered 429; the last data stays valid until `retryAt`. */
+			rateLimited?: boolean;
+			/** ISO time of the next automatic attempt. */
+			retryAt?: string;
+	  };
 
 export interface AccountInfo {
 	id: string;

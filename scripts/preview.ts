@@ -1,6 +1,6 @@
 // Builds the popover UI against a mock bridge into .preview/ and serves it.
 //   bun run preview            → http://localhost:5173/?platform=mac&scenario=two
-// Query: platform=mac|win|linux, scenario=two|one|empty, view=settings
+// Query: platform=mac|win|linux, scenario=two|one|empty, view=settings, stale=1
 import { cp, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 

@@ -56,7 +56,7 @@ export function linuxDesktopEntry(exec: string): string {
 	return `[Desktop Entry]
 Type=Application
 Name=AIUsageBar
-Comment=ChatGPT & Claude usage limits in the tray
+Comment=Claude, ChatGPT & Kimi usage limits in the tray
 Exec="${exec.replace(/"/g, '\\"')}"
 X-GNOME-Autostart-enabled=true
 Terminal=false
